@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.db.mongodb import get_db
+from app.core.database import get_db
 
 router = APIRouter(tags=["Health"])
 

@@ -1,8 +1,8 @@
 from fastapi import APIRouter, Depends
 
 from app.core.security import get_current_user
-from app.schemas.user import UserResponse, UserUpdate
-from app.services.user_service import get_user_by_id, update_user, delete_user
+from app.modules.users.schemas import UserResponse, UserUpdate
+from app.modules.users.service import get_user_by_id, update_user, delete_user
 
 router = APIRouter(prefix="/api/users", tags=["Users"])
 

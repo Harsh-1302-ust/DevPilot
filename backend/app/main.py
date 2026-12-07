@@ -1,10 +1,17 @@
 from contextlib import asynccontextmanager
 
+# Make Python's TLS use the OS (Windows) certificate store, so HTTPS calls work
+# behind a corporate proxy like Zscaler that injects its own root CA. Must run
+# before any library opens an HTTPS connection (e.g. the Azure OpenAI client).
+import truststore
+
+truststore.inject_into_ssl()
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db.mongodb import connect_db, close_db
-from app.routes import auth, users, health
+from app.core.database import connect_db, close_db
+from app.api.router import api_router
 
 
 @asynccontextmanager
@@ -29,6 +36,4 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(health.router)
-app.include_router(auth.router)
-app.include_router(users.router)
+app.include_router(api_router)

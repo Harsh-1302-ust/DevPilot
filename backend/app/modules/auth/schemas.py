@@ -1,25 +1,18 @@
 from pydantic import BaseModel, EmailStr, Field
 
+from app.modules.users.schemas import UserResponse
+
 
 class UserRegister(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
     email: EmailStr
-    password: str = Field(..., min_length=6)
+    # max_length guards the bcrypt 72-byte limit (see core/security.py).
+    password: str = Field(..., min_length=6, max_length=72)
 
 
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
-
-
-class UserResponse(BaseModel):
-    id: str
-    name: str
-    email: str
-
-
-class UserUpdate(BaseModel):
-    name: str | None = Field(None, min_length=2, max_length=100)
 
 
 class TokenResponse(BaseModel):
