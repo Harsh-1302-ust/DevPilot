@@ -244,6 +244,18 @@ def get_repo(user_id: str, repo_id: str) -> RepositoryResponse:
     return _to_response(_get_owned_doc(user_id, repo_id))
 
 
+# Public helpers for other modules (e.g. ingestion) — enforce ownership and
+# reuse the storage-path convention instead of duplicating it.
+def get_repo_doc(user_id: str, repo_id: str) -> dict:
+    """Return the raw repository document, raising 404 unless the user owns it."""
+    return _get_owned_doc(user_id, repo_id)
+
+
+def repo_storage_dir(user_id: str, repo_id: str) -> str:
+    """Absolute-ish path to where this repo's files live on disk."""
+    return _repo_dir(user_id, repo_id)
+
+
 def delete_repo(user_id: str, repo_id: str) -> dict:
     doc = _get_owned_doc(user_id, repo_id)
     repo_path = _repo_dir(user_id, repo_id)
