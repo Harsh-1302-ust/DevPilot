@@ -33,6 +33,11 @@ from app.modules.repositories.service import get_repo_doc
 
 HISTORY_LIMIT = 8  # messages loaded as conversation memory
 
+# Recent messages of each conversation, kept in this process so a question does not
+# re-read the history from MongoDB. Filled on first use, appended on every save.
+_history_cache: dict[str, list[dict]] = {}
+_cache_lock = threading.Lock()  # answers are saved from a worker thread
+
 
 def _conversations():
     return get_db()["conversations"]
@@ -106,10 +111,17 @@ def list_messages(owner_id: str, conversation_id: str) -> list[MessageResponse]:
     return [_to_message(d) for d in docs]
 
 
+def _forget(conversation_ids: list[str]) -> None:
+    with _cache_lock:
+        for conversation_id in conversation_ids:
+            _history_cache.pop(conversation_id, None)
+
+
 def delete_conversation(owner_id: str, conversation_id: str) -> dict:
     doc = _owned(owner_id, conversation_id)
     _messages().delete_many({"conversation_id": conversation_id})
     _conversations().delete_one({"_id": doc["_id"]})
+    _forget([conversation_id])
     return {"detail": "Conversation deleted"}
 
 
@@ -118,19 +130,26 @@ def delete_for_repo(repo_id: str) -> None:
     if ids:
         _messages().delete_many({"conversation_id": {"$in": ids}})
         _conversations().delete_many({"repo_id": repo_id})
+        _forget(ids)
 
 
 # --------------------------------------------------------------------------- #
 # messages
 # --------------------------------------------------------------------------- #
 def _history(conversation_id: str) -> list[dict]:
-    docs = (
-        _messages()
-        .find({"conversation_id": conversation_id})
-        .sort("created_at", -1)
-        .limit(HISTORY_LIMIT)
-    )
-    return [{"role": d["role"], "content": d["content"]} for d in reversed(list(docs))]
+    with _cache_lock:
+        cached = _history_cache.get(conversation_id)
+    if cached is None:
+        docs = (
+            _messages()
+            .find({"conversation_id": conversation_id})
+            .sort("created_at", -1)
+            .limit(HISTORY_LIMIT)
+        )
+        cached = [{"role": d["role"], "content": d["content"]} for d in reversed(list(docs))]
+        with _cache_lock:
+            _history_cache[conversation_id] = cached
+    return list(cached)
 
 
 def _save_message(conversation: dict, role: str, content: str, citations: list | None = None) -> dict:
@@ -143,6 +162,11 @@ def _save_message(conversation: dict, role: str, content: str, citations: list |
         "created_at": datetime.now(timezone.utc),
     }
     doc["_id"] = _messages().insert_one(doc).inserted_id
+    with _cache_lock:
+        cached = _history_cache.get(doc["conversation_id"])
+        if cached is not None:  # only if loaded; otherwise the next read starts from MongoDB
+            cached.append({"role": role, "content": content})
+            del cached[:-HISTORY_LIMIT]
     update: dict = {"updated_at": doc["created_at"]}
     if role == "user" and conversation["title"] == "New conversation":
         update["title"] = content[:60]

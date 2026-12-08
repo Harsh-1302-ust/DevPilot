@@ -39,23 +39,6 @@ async function streamSSE(url, body, onEvent) {
   }
 }
 
-function Citations({ items }) {
-  if (!items?.length) return null;
-  return (
-    <div className="mt-3 flex flex-wrap gap-2">
-      {items.map((c, i) => (
-        <span
-          key={i}
-          title={c.snippet}
-          className="rounded-md bg-slate-950/70 px-2 py-1 font-mono text-[11px] text-slate-400 ring-1 ring-slate-800"
-        >
-          [{i + 1}] {c.path.split("/").slice(-2).join("/")} · {c.name} · L{c.start_line}–{c.end_line}
-        </span>
-      ))}
-    </div>
-  );
-}
-
 export default function Chat() {
   const [repoId, setRepoId] = useRepoId();
   const { data: conversationData } = useResource(
@@ -69,6 +52,8 @@ export default function Chat() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const bottomRef = useRef(null);
+  // The conversation we just created ourselves: its messages are already on screen.
+  const skipLoadFor = useRef(null);
 
   // Refresh the cached conversation list after a change (no direct request here).
   const loadConversations = () => invalidate("conversations:");
@@ -80,6 +65,11 @@ export default function Chat() {
 
   useEffect(() => {
     if (!activeId) return;
+    if (skipLoadFor.current === activeId) {
+      // Loading now would replace the streaming answer with the empty saved list.
+      skipLoadFor.current = null;
+      return;
+    }
     api.get(`/api/conversations/${activeId}/messages`).then((r) => setMessages(r.data)).catch((e) => setError(errMsg(e)));
   }, [activeId]);
 
@@ -117,6 +107,7 @@ export default function Chat() {
       if (!conversation) {
         const r = await api.post(`/api/repositories/${repoId}/conversations`, {});
         conversation = r.data.id;
+        skipLoadFor.current = conversation;
         setActiveId(conversation);
       }
       const pending = { id: "pending", role: "assistant", content: "", citations: [], streaming: true };
@@ -215,7 +206,6 @@ export default function Chat() {
                       {m.content || (m.streaming ? "Thinking…" : "")}
                       {m.streaming && m.content && <span className="ml-0.5 animate-pulse">▍</span>}
                     </div>
-                    {m.role === "assistant" && <Citations items={m.citations} />}
                   </div>
                 </div>
               ))}

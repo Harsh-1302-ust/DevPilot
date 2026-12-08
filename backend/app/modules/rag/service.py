@@ -17,7 +17,6 @@ from fastapi import HTTPException, status
 from app.core.config import settings
 from app.core.database import get_db
 from app.integrations.groq import client as groq
-from app.integrations.huggingface import embeddings
 from app.modules.guardrails import service as guardrails
 from app.modules.llmops.tracer import trace_context
 from app.modules.rag import generator, retriever, vector_store
@@ -54,14 +53,7 @@ def index_repository_rag(owner_id: str, repo_id: str, strategy: str = "code_awar
 
     for start in range(0, len(chunks), _EMBED_BATCH):
         batch = chunks[start : start + _EMBED_BATCH]
-        vectors = embeddings.embed_texts([c["text"] for c in batch])
-        vector_store.add_chunks(
-            repo_id,
-            ids=[c["id"] for c in batch],
-            embeddings=vectors,
-            documents=[c["text"] for c in batch],
-            metadatas=[c["metadata"] for c in batch],
-        )
+        vector_store.add_chunks(repo_id, batch)  # LangChain embeds and stores the batch
         done = min(start + _EMBED_BATCH, len(chunks))
         _set_rag(repo_doc["_id"], rag_progress=int(done * 100 / max(len(chunks), 1)))
 

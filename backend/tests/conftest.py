@@ -26,6 +26,11 @@ os.environ["RERANK_ENABLED"] = "false"
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from langchain_core.embeddings import Embeddings  # noqa: E402
+from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E402
+from langchain_core.messages import AIMessage, AIMessageChunk  # noqa: E402
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult  # noqa: E402
+
 from app.core.database import get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from scripts.sample_repo import build_zip  # noqa: E402
@@ -44,6 +49,53 @@ def fake_embed(texts: list[str]) -> list[list[float]]:
         norm = math.sqrt(sum(v * v for v in vec)) or 1.0
         vectors.append([v / norm for v in vec])
     return vectors
+
+
+class FakeEmbeddings(Embeddings):
+    """A LangChain embeddings object backed by fake_embed."""
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return fake_embed(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        return fake_embed([text])[0]
+
+
+def make_fake_chat_model(llm: "FakeLLM"):
+    """A LangChain chat model that answers with llm.reply and records every call in llm.calls."""
+
+    class FakeChatModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "fake"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            llm.calls.append(_as_dicts(messages))
+            _trace(messages, llm.reply)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=llm.reply))])
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            llm.calls.append(_as_dicts(messages))
+            _trace(messages, llm.reply)
+            for word in llm.reply.split(" "):
+                yield ChatGenerationChunk(message=AIMessageChunk(content=word + " "))
+
+    return FakeChatModel()
+
+
+_ROLES = {"human": "user", "ai": "assistant", "system": "system"}
+
+
+def _trace(messages, reply: str) -> None:
+    """Write the same monitoring record the real LlmTraceHandler writes."""
+    from app.modules.llmops.tracer import record_llm_call
+
+    record_llm_call(model="fake-model", input_tokens=10, output_tokens=5, latency_ms=1.0,
+                    input_preview=str(messages[-1].content), output_preview=reply)
+
+
+def _as_dicts(messages) -> list[dict]:
+    return [{"role": _ROLES.get(m.type, m.type), "content": m.content} for m in messages]
 
 
 class FakeLLM:
@@ -88,15 +140,15 @@ def client():
 @pytest.fixture(autouse=True)
 def fakes(monkeypatch):
     """Every test gets the fake LLM and fake embeddings."""
-    from app.integrations.groq import client as groq
+    from app.integrations.groq import chat_models, client as groq
     from app.integrations.huggingface import embeddings
 
     llm = FakeLLM()
     monkeypatch.setattr(groq, "chat", llm.chat)
     monkeypatch.setattr(groq, "chat_stream", llm.chat_stream)
     monkeypatch.setattr(groq, "generate", llm.generate)
-    monkeypatch.setattr(embeddings, "embed_texts", fake_embed)
-    monkeypatch.setattr(embeddings, "embed_query", lambda text: fake_embed([text])[0])
+    monkeypatch.setattr(chat_models, "get_chat_model", lambda *a, **k: make_fake_chat_model(llm))
+    monkeypatch.setattr(embeddings, "get_embeddings", lambda: FakeEmbeddings())
     return llm
 
 

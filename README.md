@@ -16,10 +16,12 @@ DevPilot is an AI engineering assistant for code repositories. Add a repository 
 | Database | MongoDB (users, repositories, files, chats, agent runs, proposals, logs) |
 | Auth | JWT (HS256) with bcrypt password hashing |
 | LLM | Groq (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) |
-| Agents | Google ADK, with LiteLLM as the bridge to Groq |
+| RAG framework | LangChain: `ChatGroq`, prompt templates, `Chroma`, `EnsembleRetriever`, `HuggingFaceEmbeddings`, `HuggingFaceCrossEncoder`, text splitters |
+| Agents | Google ADK, with LiteLLM as the bridge to Groq (agents do not use LangChain) |
 | Embeddings and reranking | Local Hugging Face models (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), no API key |
-| Vector store | ChromaDB (persisted locally) |
-| Keyword search | BM25 (rank-bm25), fused with vector search by Reciprocal Rank Fusion |
+| Vector store | ChromaDB (persisted locally), through LangChain's `Chroma` wrapper |
+| Keyword search | BM25 scoring with `rank-bm25`, wrapped in a LangChain retriever |
+| Hybrid search | LangChain `EnsembleRetriever`, using Reciprocal Rank Fusion (rank positions only) |
 | Protocols | MCP (tool server and client), A2A (agent cards and JSON-RPC tasks) |
 
 ## How it works
@@ -27,8 +29,8 @@ DevPilot is an AI engineering assistant for code repositories. Add a repository 
 1. **Add a repository.** The backend clones a public GitHub repo (shallow, into a temp folder) or extracts an uploaded ZIP. Visible text files are stored in MongoDB. Secret files (`.env`, `*.pem`, `*.key`, `id_rsa`, and similar) are never stored. The temp folder is deleted.
 2. **Analyze.** In the background:
    - **Ingestion** scans the files and parses Python with `ast`, recording functions, classes, imports and line ranges.
-   - **Indexing** splits the code into chunks (one per function or class where possible), embeds them locally, and stores them in ChromaDB.
-3. **Chat.** Each question is rewritten to be standalone, searched with hybrid retrieval (semantic plus BM25), reranked, and answered by the LLM from the retrieved chunks only. Answers stream to the browser and include numbered citations.
+   - **Indexing** splits the code into chunks (one per function or class where possible), embeds them locally through LangChain, and stores them in ChromaDB.
+3. **Chat.** Each question is rewritten to be standalone (using the last few messages), searched with hybrid retrieval (semantic plus BM25), optionally reranked, and answered by a LangChain chain (prompt, then `ChatGroq`, then parser) using only the retrieved chunks. Answers stream to the browser. The backend stores the citations with each answer, but the chat page does not display them. Recent messages of each conversation are cached in the backend process, so follow-up questions do not re-read the history from MongoDB every time.
 4. **Agents.** A run executes in a background thread and records each thought, tool call and result, so the UI can show progress live.
    - *Single agent:* one agent with read-only tools.
    - *Team:* a Planner, then Code Analysis and Security in parallel, then a Developer, a Tester, a Reviewer, and a Supervisor report. Each agent has only the tools it needs.
@@ -44,7 +46,7 @@ DevPilot/
 │   │   ├── main.py              # FastAPI app, CORS, lifespan
 │   │   ├── api/router.py        # Mounts every module's router
 │   │   ├── core/                # config, database, security, logging, audit
-│   │   ├── integrations/        # groq, huggingface (embeddings, reranker)
+│   │   ├── integrations/        # groq (client + LangChain chat_models), huggingface (embeddings, reranker)
 │   │   └── modules/             # one folder per feature: routes, service, schemas
 │   │       ├── auth/  users/  repositories/  ingestion/  rag/  chat/
 │   │       ├── agents/  multi_agent/  approvals/  guardrails/
@@ -157,7 +159,9 @@ cd backend
 ../venv/Scripts/python.exe -m pytest
 ```
 
-The test suites cover auth, repositories, ingestion, RAG and chat, approvals, guardrails, and evaluations, LLMOps and A2A. Set `RERANK_ENABLED=false` if you want to skip loading the reranker model.
+The test suites cover auth, repositories, ingestion, RAG and chat, approvals, guardrails, and evaluations, LLMOps and A2A. The tests replace the embedding model and the chat model with fakes, and they turn the reranker off, so they run without downloads or API calls.
+
+Known failing test: `tests/test_guardrails.py::test_sensitive_id_redaction_uses_checksum`. The PII redaction counts two matches where the test expects one. This is not yet fixed.
 
 ## Security notes
 
@@ -168,6 +172,9 @@ The test suites cover auth, repositories, ingestion, RAG and chat, approvals, gu
 
 ## Status
 
-Built: authentication, repository ingestion, RAG chat with hybrid retrieval and reranking, single and multi-agent runs, human-in-the-loop approvals, guardrails, LLMOps tracing, evaluations, MCP and A2A endpoints.
+Built: authentication with access and refresh tokens (refresh tokens rotate, and logout revokes them), repository ingestion, RAG chat with hybrid retrieval and reranking (built on LangChain), single and multi-agent runs, human-in-the-loop approvals, guardrails, LLMOps tracing, evaluations, MCP and A2A endpoints. Some admin-only endpoints, such as prompt versioning, are restricted to admins.
 
-Not yet done: refresh tokens and role-based access control (roles exist in the data model, but enforcement is limited), and JavaScript/TypeScript deep parsing (only file-level metadata for non-Python files).
+Not yet done:
+- Reranking is built but off in the chat page (the page sends `rerank: false`).
+- Advanced RAG steps: multi-query or HyDE retrieval, parent-child context (returning the whole class or file around a match), MMR diversity, context compression, a faithfulness check on answers, and a corrective retry when retrieval is weak.
+- JavaScript and TypeScript deep parsing. Only file-level metadata is stored for non-Python files, even though the chunker mentions those languages.

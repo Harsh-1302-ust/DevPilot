@@ -1,10 +1,11 @@
-"""Retrieval: find the chunks most relevant to a question.
+"""Retrieval: find the chunks most relevant to a question, as LangChain retrievers.
 
 Modes:
-- semantic: embed the question, ask Chroma for the nearest chunks (meaning).
-- keyword:  BM25 over the same chunks (exact tokens such as symbol names).
-- hybrid:   both, fused with Reciprocal Rank Fusion (RRF). RRF needs no score
-            normalisation: it rewards chunks ranked high by either method.
+- semantic: SemanticRetriever asks the Chroma vector store for the nearest chunks (meaning).
+- keyword:  KeywordRetriever scores every chunk with BM25 (exact tokens such as symbol names).
+- hybrid:   LangChain's EnsembleRetriever runs both and fuses the rankings with
+            Reciprocal Rank Fusion (RRF). RRF needs no score normalisation: it
+            rewards chunks ranked high by either method.
 
 Optional steps:
 - metadata filter: restrict to a path prefix and/or a language.
@@ -14,8 +15,12 @@ Optional steps:
 import re
 import time
 
+from langchain_classic.retrievers import EnsembleRetriever
+from langchain_core.documents import Document
+from langchain_core.retrievers import BaseRetriever
+from rank_bm25 import BM25Okapi
+
 from app.core.config import settings
-from app.integrations.huggingface import embeddings
 from app.modules.rag import vector_store
 
 MODES = ("semantic", "keyword", "hybrid")
@@ -54,8 +59,6 @@ def _matches(meta: dict, path_prefix: str | None, language: str | None) -> bool:
 
 
 def _bm25_index(repo_id: str):
-    from rank_bm25 import BM25Okapi
-
     total = vector_store.count(repo_id)
     cached = _bm25_cache.get(repo_id)
     if cached and cached[0] == total:
@@ -91,26 +94,58 @@ def keyword_search(repo_id: str, question: str, limit: int,
 
 def semantic_search(repo_id: str, question: str, limit: int,
                     path_prefix: str | None = None, language: str | None = None) -> list[dict]:
-    query_vec = embeddings.embed_query(question)
     where = {"language": language} if language else None
     # Chroma has no "starts with" filter, so over-fetch and filter the path here.
     fetch = limit * 4 if path_prefix else limit
-    hits = vector_store.query(repo_id, query_vec, n_results=fetch, where=where)
+    hits = vector_store.search(repo_id, question, fetch, where=where)
     if path_prefix:
         hits = [h for h in hits if _matches(h["metadata"], path_prefix, None)]
     return hits[:limit]
 
 
-def _rrf_fuse(rankings: list[list[dict]], limit: int) -> list[dict]:
-    scores: dict[str, float] = {}
-    best: dict[str, dict] = {}
-    for ranked in rankings:
-        for rank, hit in enumerate(ranked):
-            cid = hit["id"]
-            scores[cid] = scores.get(cid, 0.0) + 1.0 / (_RRF_K + rank + 1)
-            best.setdefault(cid, hit)
-    fused = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:limit]
-    return [{**best[cid], "score": score} for cid, score in fused]
+# --------------------------------------------------------------------------- #
+# LangChain retrievers
+# --------------------------------------------------------------------------- #
+class _ChunkRetriever(BaseRetriever):
+    """Shared shape: a repo, how many chunks to return, and optional filters."""
+
+    repo_id: str
+    k: int
+    path_prefix: str | None = None
+    language: str | None = None
+
+    def _hits(self, question: str) -> list[dict]:
+        raise NotImplementedError
+
+    def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
+        return [
+            Document(
+                page_content=h["document"],
+                metadata={**h["metadata"], "chunk_id": h["id"], "score": h["score"]},
+            )
+            for h in self._hits(query)
+        ]
+
+
+class SemanticRetriever(_ChunkRetriever):
+    def _hits(self, question: str) -> list[dict]:
+        return semantic_search(self.repo_id, question, self.k, self.path_prefix, self.language)
+
+
+class KeywordRetriever(_ChunkRetriever):
+    def _hits(self, question: str) -> list[dict]:
+        return keyword_search(self.repo_id, question, self.k, self.path_prefix, self.language)
+
+
+def _docs_to_hits(docs: list[Document], *, use_rank_score: bool) -> list[dict]:
+    """Back to the hit dicts used by the rest of RAG (citations, prompts, reranker)."""
+    hits = []
+    for rank, doc in enumerate(docs):
+        score = 1.0 / (_RRF_K + rank + 1) if use_rank_score else doc.metadata["score"]
+        metadata = {k: v for k, v in doc.metadata.items() if k not in ("chunk_id", "score")}
+        hits.append({"id": doc.metadata["chunk_id"], "document": doc.page_content,
+                     "metadata": metadata, "score": float(score)})
+    return hits
 
 
 def retrieve(repo_id: str, question: str, top_k: int = 5, *, mode: str = "hybrid",
@@ -122,20 +157,24 @@ def retrieve(repo_id: str, question: str, top_k: int = 5, *, mode: str = "hybrid
     # RERANK_ENABLED=false switches the reranker off everywhere (e.g. low-memory machines, tests).
     use_rerank = settings.rerank_enabled and (rerank is None or rerank)
     pool = max(top_k * 4, 20)  # fetch a wider pool, then narrow down
+    filters = {"repo_id": repo_id, "k": pool, "path_prefix": path_prefix, "language": language}
     start = time.perf_counter()
 
     if mode == "semantic":
-        hits = semantic_search(repo_id, question, pool, path_prefix, language)
+        docs = SemanticRetriever(**filters).invoke(question)
+        hits = _docs_to_hits(docs, use_rank_score=False)
     elif mode == "keyword":
-        hits = keyword_search(repo_id, question, pool, path_prefix, language)
+        docs = KeywordRetriever(**filters).invoke(question)
+        hits = _docs_to_hits(docs, use_rank_score=False)
     else:
-        hits = _rrf_fuse(
-            [
-                semantic_search(repo_id, question, pool, path_prefix, language),
-                keyword_search(repo_id, question, pool, path_prefix, language),
-            ],
-            pool,
+        ensemble = EnsembleRetriever(
+            retrievers=[SemanticRetriever(**filters), KeywordRetriever(**filters)],
+            weights=[0.5, 0.5],
+            c=_RRF_K,
+            id_key="chunk_id",
         )
+        docs = ensemble.invoke(question)[:pool]
+        hits = _docs_to_hits(docs, use_rank_score=True)
     retrieve_ms = (time.perf_counter() - start) * 1000
 
     rerank_ms = 0.0
