@@ -11,3 +11,5 @@ node_modules/
 *.log
 backend/storage/
 backend/chroma_db/
+backend/chroma_itest/
+.pytest_cache/
