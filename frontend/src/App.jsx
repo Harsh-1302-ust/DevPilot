@@ -6,6 +6,10 @@ import Register from "./pages/Register";
 import Dashboard from "./pages/Dashboard";
 import Repositories from "./pages/Repositories";
 import RepoDetail from "./pages/RepoDetail";
+import Chat from "./pages/Chat";
+import Agents from "./pages/Agents";
+import Approvals from "./pages/Approvals";
+import Monitoring from "./pages/Monitoring";
 
 export default function App() {
   return (
@@ -22,6 +26,10 @@ export default function App() {
         <Route path="/" element={<Dashboard />} />
         <Route path="/repositories" element={<Repositories />} />
         <Route path="/repositories/:id" element={<RepoDetail />} />
+        <Route path="/chat" element={<Chat />} />
+        <Route path="/agents" element={<Agents />} />
+        <Route path="/approvals" element={<Approvals />} />
+        <Route path="/monitoring" element={<Monitoring />} />
       </Route>
     </Routes>
   );

@@ -10,3 +10,4 @@ node_modules/
 .vscode/
 *.log
 backend/storage/
+backend/chroma_db/

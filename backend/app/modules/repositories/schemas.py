@@ -34,9 +34,14 @@ class RepositoryResponse(BaseModel):
     source_type: SourceType
     github_url: str | None = None
     branch: str | None = None
-    status: RepositoryStatus
+    status: RepositoryStatus          # ingestion: ready -> indexing -> indexed
     file_count: int
     created_at: datetime
+    index_stats: dict | None = None   # files parsed, functions, classes, languages
+    rag_status: str = "none"          # AI index: none -> indexing -> ready
+    rag_progress: int = 0
+    rag_chunk_count: int = 0
+    error: str | None = None
 
 
 class FileNode(BaseModel):
@@ -47,6 +52,14 @@ class FileNode(BaseModel):
     type: str                      # "file" or "dir"
     size: int | None = None        # bytes, for files only
     children: list["FileNode"] | None = None
+
+
+class FileContentResponse(BaseModel):
+    """Contents of one file. `content` is None when the file is binary or too large."""
+
+    path: str
+    is_text: bool
+    content: str | None = None
 
 
 FileNode.model_rebuild()

@@ -1,8 +1,14 @@
 from fastapi import APIRouter, Depends
 
-from app.core.security import get_current_user
-from app.modules.users.schemas import UserResponse, UserUpdate
-from app.modules.users.service import get_user_by_id, update_user, delete_user
+from app.core.security import get_current_user, require_role
+from app.modules.users.schemas import RoleUpdate, UserResponse, UserUpdate
+from app.modules.users.service import (
+    delete_user,
+    get_user_by_id,
+    list_users,
+    set_role,
+    update_user,
+)
 
 router = APIRouter(prefix="/api/users", tags=["Users"])
 
@@ -24,3 +30,16 @@ def update_current_user(
 @router.delete("/me")
 def delete_current_user(current_user: dict = Depends(get_current_user)):
     return delete_user(current_user["user_id"])
+
+
+# Admin-only endpoints (role-based access control).
+@router.get("", response_model=list[UserResponse])
+def list_all_users(_: dict = Depends(require_role("admin"))):
+    return list_users()
+
+
+@router.patch("/{user_id}/role", response_model=UserResponse)
+def change_user_role(
+    user_id: str, data: RoleUpdate, _: dict = Depends(require_role("admin"))
+):
+    return set_role(user_id, data.role)

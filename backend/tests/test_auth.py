@@ -1,38 +1,64 @@
-"""Smoke test for the auth + users flow against a live local MongoDB.
+from tests.conftest import PASSWORD, make_user
 
-Run from the backend/ directory:
-    ../venv/Scripts/python.exe -m tests.test_auth
-"""
 
-from app.core.database import connect_db, get_db
-from app.modules.auth.service import register_user, login_user
-from app.modules.users.service import get_user_by_id, update_user, delete_user
-from app.modules.auth.schemas import UserRegister, UserLogin
+def test_register_login_and_me(client):
+    u = make_user(client, "Alice")
+    r = client.get("/api/users/me", headers=u["headers"])
+    assert r.status_code == 200
+    assert r.json()["email"] == u["email"]
+    assert "password_hash" not in r.json()
 
-connect_db()
-db = get_db()
 
-# Start clean so the test is repeatable.
-db["users"].delete_many({"email": "test@example.com"})
+def test_duplicate_email_is_rejected(client):
+    u = make_user(client)
+    r = client.post("/api/auth/register", json={"name": "Again", "email": u["email"], "password": PASSWORD})
+    assert r.status_code == 409
 
-# Register -> now returns the created user (no token).
-created = register_user(
-    UserRegister(name="Test", email="test@example.com", password="test123456")
-)
-print("REGISTER OK -", created.name, created.email, "id:", created.id)
 
-# Login -> returns a token + user.
-logged_in = login_user(UserLogin(email="test@example.com", password="test123456"))
-user_id = logged_in.user.id
-print("LOGIN OK - token_length:", len(logged_in.access_token))
+def test_validation_errors(client):
+    r = client.post("/api/auth/register", json={"name": "A", "email": "not-an-email", "password": "x"})
+    assert r.status_code == 422
 
-# Read.
-print("GET OK -", get_user_by_id(user_id).name)
 
-# Update.
-print("UPDATE OK -", update_user(user_id, "Updated Name").name)
+def test_wrong_password_and_missing_token(client):
+    u = make_user(client)
+    r = client.post("/api/auth/login", json={"email": u["email"], "password": "wrong-password"})
+    assert r.status_code == 401
+    assert client.get("/api/users/me").status_code in (401, 403)
+    assert client.get("/api/users/me", headers={"Authorization": "Bearer garbage"}).status_code == 401
 
-# Delete.
-print("DELETE OK -", delete_user(user_id))
 
-print("ALL TESTS PASSED")
+def test_refresh_token_rotation_and_logout(client):
+    u = make_user(client)
+    r = client.post("/api/auth/refresh", json={"refresh_token": u["refresh_token"]})
+    assert r.status_code == 200
+    new_refresh = r.json()["refresh_token"]
+    assert new_refresh != u["refresh_token"]
+    # The old refresh token was used once and must not work again.
+    assert client.post("/api/auth/refresh", json={"refresh_token": u["refresh_token"]}).status_code == 401
+    # Logout revokes the current refresh token.
+    assert client.post("/api/auth/logout", json={"refresh_token": new_refresh}).status_code == 200
+    assert client.post("/api/auth/refresh", json={"refresh_token": new_refresh}).status_code == 401
+
+
+def test_role_based_access(client):
+    from app.core.database import get_db
+
+    normal = make_user(client)
+    get_db()["users"].update_one({"email": normal["email"]}, {"$set": {"role": "user"}})
+    normal = {**normal, **_relogin(client, normal["email"])}
+    assert client.get("/api/users", headers=normal["headers"]).status_code == 403
+
+    admin = make_user(client)
+    get_db()["users"].update_one({"email": admin["email"]}, {"$set": {"role": "admin"}})
+    admin_headers = _relogin(client, admin["email"])["headers"]
+    r = client.get("/api/users", headers=admin_headers)
+    assert r.status_code == 200 and len(r.json()) >= 2
+    # An admin can change someone's role.
+    r = client.patch(f"/api/users/{normal['user']['id']}/role", headers=admin_headers, json={"role": "admin"})
+    assert r.status_code == 200 and r.json()["role"] == "admin"
+
+
+def _relogin(client, email):
+    r = client.post("/api/auth/login", json={"email": email, "password": PASSWORD})
+    return {"headers": {"Authorization": f"Bearer {r.json()['access_token']}"}}

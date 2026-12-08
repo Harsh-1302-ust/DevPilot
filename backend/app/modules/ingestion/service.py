@@ -1,8 +1,9 @@
-"""Code ingestion: scan a repository on disk, filter to real source files,
-parse each one, and store per-file metadata in the `code_files` collection.
+"""Code ingestion: read each stored text file, parse it, and save per-file
+structure to the `code_files` collection.
 
 Flow:
   repo status: ready --> indexing (while this runs) --> indexed (or error)
+  repo_files:  source of file contents (written at upload / clone time)
   code_files:  one document per parsed file, keyed by repo_id.
 
 Re-running ingestion replaces the repo's previous code_files (a simple
@@ -15,18 +16,12 @@ from datetime import datetime, timezone
 from bson import ObjectId
 
 from app.core.database import get_db
-from app.modules.ingestion.parsers import parse_python
+from app.modules.ingestion.parsers import parse_source
 from app.modules.ingestion.schemas import CodeFileResponse
 from app.modules.repositories.schemas import RepositoryStatus
-from app.modules.repositories.service import get_repo_doc, repo_storage_dir
+from app.modules.repositories.service import get_repo_doc
 
-# Directories that are noise / huge / not source — never scanned.
-IGNORED_DIRS = {
-    ".git", "node_modules", "__pycache__", "venv", ".venv",
-    ".idea", ".vscode", "dist", "build", ".pytest_cache", ".mypy_cache",
-}
-
-# File extension -> language label. Only these extensions are ingested.
+# File extension -> language label. Only these extensions are parsed.
 LANGUAGE_BY_EXT = {
     ".py": "python",
     ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
@@ -39,9 +34,6 @@ LANGUAGE_BY_EXT = {
     ".md": "markdown", ".txt": "text", ".sh": "shell", ".sql": "sql",
 }
 
-# Skip files bigger than this to protect an 8 GB laptop and avoid huge blobs.
-MAX_FILE_BYTES = 1_000_000  # 1 MB
-
 
 def _code_files():
     return get_db()["code_files"]
@@ -51,22 +43,8 @@ def _detect_language(path: str) -> str | None:
     return LANGUAGE_BY_EXT.get(os.path.splitext(path)[1].lower())
 
 
-def _looks_binary(data: bytes) -> bool:
-    # A NUL byte in the first chunk is a strong signal the file is not text.
-    return b"\x00" in data[:1024]
-
-
-def _iter_source_files(root: str):
-    for current, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
-        for name in files:
-            full = os.path.join(current, name)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            yield full, rel
-
-
 def ingest_repository(owner_id: str, repo_id: str) -> dict:
-    """Parse all source files in a repo. Returns the index stats dict."""
+    """Parse all stored text files in a repo. Returns the index stats dict."""
     repo_doc = get_repo_doc(owner_id, repo_id)  # raises 404 if not owned
     repos = get_db()["repositories"]
     repos.update_one(
@@ -77,7 +55,6 @@ def ingest_repository(owner_id: str, repo_id: str) -> dict:
     code_files = _code_files()
     code_files.delete_many({"repo_id": repo_id})  # full re-index
 
-    root = repo_storage_dir(owner_id, repo_id)
     stats = {
         "files_parsed": 0,
         "files_skipped": 0,
@@ -87,27 +64,14 @@ def ingest_repository(owner_id: str, repo_id: str) -> dict:
     }
     docs: list[dict] = []
 
-    for full, rel in _iter_source_files(root):
+    for file_doc in get_db()["repo_files"].find({"repo_id": repo_id}):
+        rel = file_doc["path"]
         language = _detect_language(rel)
-        if language is None:
-            stats["files_skipped"] += 1
-            continue
-        try:
-            size = os.path.getsize(full)
-        except OSError:
-            stats["files_skipped"] += 1
-            continue
-        if size > MAX_FILE_BYTES:
+        if not file_doc["is_text"] or language is None:
             stats["files_skipped"] += 1
             continue
 
-        with open(full, "rb") as fh:
-            raw = fh.read()
-        if _looks_binary(raw):
-            stats["files_skipped"] += 1
-            continue
-
-        text = raw.decode("utf-8", errors="replace")
+        text = file_doc["content"]
         line_count = text.count("\n") + 1
 
         functions: list[dict] = []
@@ -116,16 +80,18 @@ def ingest_repository(owner_id: str, repo_id: str) -> dict:
         parsed = False
         parse_error = None
 
-        if language == "python":
-            try:
-                result = parse_python(text)
+        try:
+            result = parse_source(rel, language, text)
+            if result is not None:
                 functions = result["functions"]
                 classes = result["classes"]
                 imports = result["imports"]
                 parsed = True
-            except SyntaxError as exc:
-                parse_error = f"SyntaxError: {exc}"
-        # Non-Python languages: file-level metadata only (deep parse = Module 3b).
+        except SyntaxError as exc:
+            parse_error = f"SyntaxError: {exc}"
+        except Exception as exc:  # noqa: BLE001 - one bad file must not stop the run
+            parse_error = f"{type(exc).__name__}: {exc}"[:200]
+        # Other languages keep file-level metadata only.
 
         stats["files_parsed"] += 1
         stats["functions"] += len(functions)
@@ -138,7 +104,7 @@ def ingest_repository(owner_id: str, repo_id: str) -> dict:
                 "owner_id": owner_id,
                 "path": rel,
                 "language": language,
-                "size_bytes": size,
+                "size_bytes": file_doc["size_bytes"],
                 "line_count": line_count,
                 "functions": functions,
                 "classes": classes,

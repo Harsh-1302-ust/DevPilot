@@ -1,18 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import api, { errMsg } from "../api/client";
+import RagPanel from "../components/RagPanel";
 
-function Tree({ nodes, depth = 0 }) {
+function Tree({ nodes, depth = 0, onSelect }) {
   return (
     <ul>
       {nodes.map((node) => (
-        <TreeItem key={node.path} node={node} depth={depth} />
+        <TreeItem key={node.path} node={node} depth={depth} onSelect={onSelect} />
       ))}
     </ul>
   );
 }
 
-function TreeItem({ node, depth }) {
+function TreeItem({ node, depth, onSelect }) {
   const [open, setOpen] = useState(depth < 1);
   const pad = { paddingLeft: `${depth * 16 + 8}px` };
 
@@ -22,7 +23,12 @@ function TreeItem({ node, depth }) {
         style={pad}
         className="flex items-center justify-between py-1 pr-3 text-sm text-slate-300"
       >
-        <span>📄 {node.name}</span>
+        <button
+          onClick={() => onSelect?.(node.path)}
+          className="text-left hover:text-indigo-400"
+        >
+          📄 {node.name}
+        </button>
         {node.size != null && (
           <span className="text-xs text-slate-500">{node.size} B</span>
         )}
@@ -39,7 +45,9 @@ function TreeItem({ node, depth }) {
       >
         {open ? "📂" : "📁"} {node.name}
       </button>
-      {open && node.children && <Tree nodes={node.children} depth={depth + 1} />}
+      {open && node.children && (
+        <Tree nodes={node.children} depth={depth + 1} onSelect={onSelect} />
+      )}
     </li>
   );
 }
@@ -114,6 +122,21 @@ export default function RepoDetail() {
   const [codeFiles, setCodeFiles] = useState([]);
   const [error, setError] = useState("");
   const pollRef = useRef(null);
+  const [selected, setSelected] = useState(null); // path of the open file
+  const [fileContent, setFileContent] = useState(null); // { is_text, content }
+
+  const openFile = async (path) => {
+    setError("");
+    try {
+      const r = await api.get(`/api/repositories/${id}/files/content`, {
+        params: { path },
+      });
+      setSelected(path);
+      setFileContent(r.data);
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  };
 
   const loadIndex = async () => {
     const r = await api.get(`/api/repositories/${id}/index`);
@@ -247,6 +270,9 @@ export default function RepoDetail() {
         )}
       </div>
 
+      {/* Ask the codebase (RAG) */}
+      <RagPanel repoId={id} />
+
       {/* Code structure (parsed files) */}
       {codeFiles.length > 0 && (
         <div className="mt-4 rounded-2xl border border-slate-800 bg-slate-900 p-4">
@@ -265,7 +291,22 @@ export default function RepoDetail() {
         {tree.length === 0 ? (
           <p className="px-1 text-sm text-slate-400">No files.</p>
         ) : (
-          <Tree nodes={tree} />
+          <Tree nodes={tree} onSelect={openFile} />
+        )}
+
+        {selected && fileContent && (
+          <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950 p-3">
+            <div className="mb-2 font-mono text-xs text-slate-400">{selected}</div>
+            {fileContent.is_text ? (
+              <pre className="max-h-96 overflow-auto whitespace-pre text-xs text-slate-200">
+                {fileContent.content}
+              </pre>
+            ) : (
+              <p className="text-sm text-slate-400">
+                Binary or too large to preview.
+              </p>
+            )}
+          </div>
         )}
       </div>
     </div>
