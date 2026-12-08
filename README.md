@@ -172,9 +172,5 @@ Known failing test: `tests/test_guardrails.py::test_sensitive_id_redaction_uses_
 
 ## Status
 
-Built: authentication with access and refresh tokens (refresh tokens rotate, and logout revokes them), repository ingestion, RAG chat with hybrid retrieval and reranking (built on LangChain), single and multi-agent runs, human-in-the-loop approvals, guardrails, LLMOps tracing, evaluations, MCP and A2A endpoints. Some admin-only endpoints, such as prompt versioning, are restricted to admins.
+Built: authentication with access and refresh tokens (refresh tokens rotate, and logout revokes them), repository ingestion, RAG chat with hybrid retrieval and reranking (built on LangChain), single and multi-agent runs, human-in-the-loop approvals, guardrails, LLMOps tracing, evaluations, MCP and A2A endpoints.
 
-Not yet done:
-- Reranking is built but off in the chat page (the page sends `rerank: false`).
-- Advanced RAG steps: multi-query or HyDE retrieval, parent-child context (returning the whole class or file around a match), MMR diversity, context compression, a faithfulness check on answers, and a corrective retry when retrieval is weak.
-- JavaScript and TypeScript deep parsing. Only file-level metadata is stored for non-Python files, even though the chunker mentions those languages.
