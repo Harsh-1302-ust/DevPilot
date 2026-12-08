@@ -1,12 +1,21 @@
+import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { timeAgo } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Badge, Card, Empty, Notice, PageHeader, Stat, toneFor } from "../components/ui";
-import { useResource } from "../store/useStore";
+import { invalidate, useResource } from "../store/useStore";
 
 export default function Dashboard() {
   const { user } = useAuth();
   const { data, error } = useResource("dashboard", "/api/dashboard");
+
+  // While a repository is being analysed, refresh the dashboard so the progress updates.
+  const analysing = data?.repositories?.some((r) => r.status === "indexing" || r.rag_status === "indexing");
+  useEffect(() => {
+    if (!analysing) return undefined;
+    const timer = setInterval(() => invalidate("dashboard"), 2000);
+    return () => clearInterval(timer);
+  }, [analysing]);
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
