@@ -107,6 +107,10 @@ STAGES = [
 ]
 
 
+# Stages that only look at proposals. They are skipped when the run has none.
+REVIEW_ONLY_STAGES = {"reviewer"}
+
+
 class SupervisorAgent(BaseAgent):
     """Runs the specialist agents in order, with retries and stage tracking."""
 
@@ -116,6 +120,11 @@ class SupervisorAgent(BaseAgent):
 
         for name, title, state_keys, critical in STAGES:
             agent = by_name[name]
+            if name in REVIEW_ONLY_STAGES and not approvals.list_proposals(
+                ctx.session.state["owner_id"], run_id=run_id
+            ):
+                set_stage(run_id, name, title, "skipped", "No changes were proposed, so there is nothing to review.")
+                continue
             set_stage(run_id, name, title, "running")
             for attempt in (1, 2):
                 try:

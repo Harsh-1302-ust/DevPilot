@@ -8,6 +8,7 @@ from app.modules.approvals.schemas import (
     BranchFile,
     DecisionRequest,
     ProposalDetail,
+    ProposalListItem,
     ProposalResponse,
     RevisionRequest,
     TestRunRequest,
@@ -18,14 +19,15 @@ router = APIRouter(prefix="/api", tags=["Approvals"])
 
 
 # ---- proposals ------------------------------------------------------------- #
-@router.get("/proposals", response_model=list[ProposalResponse])
+@router.get("/proposals", response_model=list[ProposalListItem])
 def list_proposals(
     repo_id: str | None = None,
     status: str | None = None,
     run_id: str | None = None,
     current_user: dict = Depends(get_current_user),
 ):
-    return service.list_proposals(current_user["user_id"], repo_id, status, run_id)
+    # The slim list omits diff/history; the full change is at /proposals/{id}.
+    return service.list_proposal_summaries(current_user["user_id"], repo_id, status, run_id)
 
 
 @router.get("/proposals/{proposal_id}", response_model=ProposalDetail)

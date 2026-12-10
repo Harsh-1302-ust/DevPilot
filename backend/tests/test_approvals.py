@@ -24,7 +24,9 @@ def test_full_approval_flow(client, user, repo):
     proposal = _pending(client, user, repo)[0]
     pid = proposal["id"]
     assert proposal["additions"] == 1 and proposal["deletions"] == 1
-    assert "-    return eval(code)" in proposal["diff"]
+    # The list is a lightweight summary; the diff comes from the detail endpoint.
+    detail = client.get(f"/api/proposals/{pid}", headers=user["headers"]).json()
+    assert "-    return eval(code)" in detail["diff"]
 
     # Not approved yet: cannot be applied.
     assert client.post(f"/api/proposals/{pid}/apply", headers=user["headers"]).status_code == 409

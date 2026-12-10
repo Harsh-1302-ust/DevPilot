@@ -23,6 +23,30 @@ class ProposalResponse(BaseModel):
     updated_at: datetime
 
 
+class ProposalListItem(BaseModel):
+    """Lightweight row for the proposals list.
+
+    Omits the heavy, unbounded fields (`diff`, `history`) and the full file
+    contents; those are loaded per-proposal from /api/proposals/{id}. This keeps
+    the list response small even with hundreds of proposals.
+    """
+
+    id: str
+    repo_id: str
+    run_id: str | None = None
+    path: str
+    kind: str
+    agent: str
+    status: str
+    version: int
+    is_new_file: bool
+    additions: int
+    deletions: int
+    checks: list[str] = []
+    created_at: datetime
+    updated_at: datetime
+
+
 class ProposalDetail(ProposalResponse):
     new_content: str
     original_content: str

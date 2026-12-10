@@ -223,29 +223,51 @@ async def _execute(agent, run_id: str, owner_id: str, repo_id: str, request: str
     runner = Runner(agent=agent, app_name=APP_NAME, session_service=sessions)
     message = types.Content(role="user", parts=[types.Part(text=request)])
 
-    final_text = ""
-    async for event in runner.run_async(
-        user_id=owner_id, session_id=session.id, new_message=message,
-        run_config=RunConfig(max_llm_calls=max_llm_calls),
-    ):
-        # Stop is cooperative: checked after every event, so the run ends at the next step.
-        if is_cancel_requested(run_id):
+    async def drive() -> str:
+        final_text = ""
+        async for event in runner.run_async(
+            user_id=owner_id, session_id=session.id, new_message=message,
+            run_config=RunConfig(max_llm_calls=max_llm_calls),
+        ):
+            steps, visible = _event_steps(event)
+            inc = {"usage.tool_calls": sum(1 for s in steps if s["type"] == "tool_call")}
+            usage = event.usage_metadata
+            if usage:
+                inc["usage.input_tokens"] = usage.prompt_token_count or 0
+                inc["usage.output_tokens"] = usage.candidates_token_count or 0
+                inc["usage.llm_calls"] = 1
+            update: dict = {"$inc": inc}
+            if steps:
+                now = datetime.now(timezone.utc)
+                update["$push"] = {"steps": {"$each": [{**s, "at": now} for s in steps]}}
+            _runs().update_one({"_id": ObjectId(run_id)}, update)
+            if visible and event.is_final_response() and (final_author is None or event.author == final_author):
+                final_text = visible
+        return final_text
+
+    # The run is a task so a Stop can cancel it at once, even while it waits on a
+    # rate limit or a slow LLM call. Cancelling the task interrupts those waits.
+    task = asyncio.create_task(drive())
+    stopped = {"by_user": False}
+    watcher = asyncio.create_task(_watch_for_stop(run_id, task, stopped))
+    try:
+        return await task
+    except asyncio.CancelledError:
+        if stopped["by_user"]:
             raise RunCanceled()
-        steps, visible = _event_steps(event)
-        inc = {"usage.tool_calls": sum(1 for s in steps if s["type"] == "tool_call")}
-        usage = event.usage_metadata
-        if usage:
-            inc["usage.input_tokens"] = usage.prompt_token_count or 0
-            inc["usage.output_tokens"] = usage.candidates_token_count or 0
-            inc["usage.llm_calls"] = 1
-        update: dict = {"$inc": inc}
-        if steps:
-            now = datetime.now(timezone.utc)
-            update["$push"] = {"steps": {"$each": [{**s, "at": now} for s in steps]}}
-        _runs().update_one({"_id": ObjectId(run_id)}, update)
-        if visible and event.is_final_response() and (final_author is None or event.author == final_author):
-            final_text = visible
-    return final_text
+        raise
+    finally:
+        watcher.cancel()
+
+
+async def _watch_for_stop(run_id: str, task: asyncio.Task, stopped: dict) -> None:
+    """Check the Stop flag once a second and cancel the run when it is set."""
+    while not task.done():
+        await asyncio.sleep(1.0)
+        if await asyncio.to_thread(is_cancel_requested, run_id):
+            stopped["by_user"] = True
+            task.cancel()
+            return
 
 
 def run_agent_job(agent_factory, run_id: str, *, max_llm_calls: int = 12,

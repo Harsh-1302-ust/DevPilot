@@ -21,22 +21,17 @@ from datetime import datetime, timezone
 from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import HTTPException, status
+from langchain_core.messages import BaseMessage
 
 from app.core.database import get_db
 from app.integrations.groq import client as groq
+from app.modules.chat.memory import MongoChatHistory
 from app.modules.chat.schemas import ConversationResponse, MessageResponse
 from app.modules.guardrails import service as guardrails
 from app.modules.llmops.tracer import new_trace_id, trace_context
 from app.modules.rag import generator
 from app.modules.rag import service as rag
 from app.modules.repositories.service import get_repo_doc
-
-HISTORY_LIMIT = 8  # messages loaded as conversation memory
-
-# Recent messages of each conversation, kept in this process so a question does not
-# re-read the history from MongoDB. Filled on first use, appended on every save.
-_history_cache: dict[str, list[dict]] = {}
-_cache_lock = threading.Lock()  # answers are saved from a worker thread
 
 
 def _conversations():
@@ -111,17 +106,10 @@ def list_messages(owner_id: str, conversation_id: str) -> list[MessageResponse]:
     return [_to_message(d) for d in docs]
 
 
-def _forget(conversation_ids: list[str]) -> None:
-    with _cache_lock:
-        for conversation_id in conversation_ids:
-            _history_cache.pop(conversation_id, None)
-
-
 def delete_conversation(owner_id: str, conversation_id: str) -> dict:
     doc = _owned(owner_id, conversation_id)
-    _messages().delete_many({"conversation_id": conversation_id})
+    MongoChatHistory(owner_id, conversation_id).clear()
     _conversations().delete_one({"_id": doc["_id"]})
-    _forget([conversation_id])
     return {"detail": "Conversation deleted"}
 
 
@@ -130,26 +118,14 @@ def delete_for_repo(repo_id: str) -> None:
     if ids:
         _messages().delete_many({"conversation_id": {"$in": ids}})
         _conversations().delete_many({"repo_id": repo_id})
-        _forget(ids)
 
 
 # --------------------------------------------------------------------------- #
 # messages
 # --------------------------------------------------------------------------- #
-def _history(conversation_id: str) -> list[dict]:
-    with _cache_lock:
-        cached = _history_cache.get(conversation_id)
-    if cached is None:
-        docs = (
-            _messages()
-            .find({"conversation_id": conversation_id})
-            .sort("created_at", -1)
-            .limit(HISTORY_LIMIT)
-        )
-        cached = [{"role": d["role"], "content": d["content"]} for d in reversed(list(docs))]
-        with _cache_lock:
-            _history_cache[conversation_id] = cached
-    return list(cached)
+def _history(owner_id: str, conversation_id: str) -> list[BaseMessage]:
+    """The conversation's memory: the last few messages, as LangChain messages."""
+    return MongoChatHistory(owner_id, conversation_id).messages
 
 
 def _save_message(conversation: dict, role: str, content: str, citations: list | None = None) -> dict:
@@ -162,11 +138,6 @@ def _save_message(conversation: dict, role: str, content: str, citations: list |
         "created_at": datetime.now(timezone.utc),
     }
     doc["_id"] = _messages().insert_one(doc).inserted_id
-    with _cache_lock:
-        cached = _history_cache.get(doc["conversation_id"])
-        if cached is not None:  # only if loaded; otherwise the next read starts from MongoDB
-            cached.append({"role": role, "content": content})
-            del cached[:-HISTORY_LIMIT]
     update: dict = {"updated_at": doc["created_at"]}
     if role == "user" and conversation["title"] == "New conversation":
         update["title"] = content[:60]
@@ -181,7 +152,7 @@ def _prepare(owner_id: str, conversation_id: str, content: str):
     groq.require_configured()
     rag.require_ready(owner_id, conversation["repo_id"])
     guardrails.check_user_input(content, user_id=owner_id, repo_id=conversation["repo_id"])
-    history = _history(conversation_id)  # memory = messages before this one
+    history = _history(owner_id, conversation_id)  # memory = messages before this one
     _save_message(conversation, "user", content)
     return conversation, history
 
@@ -216,7 +187,7 @@ def stream_message(owner_id: str, conversation_id: str, content: str, *,
     return _stream(owner_id, conversation, history, content, mode, rerank)
 
 
-def _stream(owner_id: str, conversation: dict, history: list[dict], content: str,
+def _stream(owner_id: str, conversation: dict, history: list[BaseMessage], content: str,
             mode: str, rerank: bool) -> Iterator[str]:
     repo_id = conversation["repo_id"]
     events: queue.Queue = queue.Queue()

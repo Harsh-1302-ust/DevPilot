@@ -16,6 +16,8 @@ from app.modules.repositories.service import (
     get_file_content,
     get_file_tree,
     get_repo,
+    import_github,
+    import_upload,
     list_repos,
 )
 
@@ -37,8 +39,8 @@ def connect_github_repository(
 ):
     repo = create_from_github(current_user["user_id"], data)
     audit(current_user["user_id"], "repository.connect", repo.name, repo_id=repo.id, source="github")
-    # Parse the code and build the AI index in the background.
-    background.add_task(analyze_repository, current_user["user_id"], repo.id)
+    # Clone, store files and build the AI index in the background.
+    background.add_task(import_github, current_user["user_id"], repo.id, data)
     return repo
 
 
@@ -56,7 +58,8 @@ async def upload_repository(
         )
     repo = create_from_upload(current_user["user_id"], name, contents)
     audit(current_user["user_id"], "repository.upload", repo.name, repo_id=repo.id, source="upload")
-    background.add_task(analyze_repository, current_user["user_id"], repo.id)
+    # Extract, store files and build the AI index in the background.
+    background.add_task(import_upload, current_user["user_id"], repo.id, contents)
     return repo
 
 

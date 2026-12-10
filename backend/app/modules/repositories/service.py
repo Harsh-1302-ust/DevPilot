@@ -26,6 +26,7 @@ from bson.errors import InvalidId
 from fastapi import HTTPException, status
 
 from app.core.database import get_db
+from app.core.logging import logger
 from app.modules.repositories.schemas import (
     FileNode,
     GithubRepoCreate,
@@ -108,6 +109,22 @@ def _safe_extract(zip_bytes: bytes, dest: str) -> None:
         zf.extractall(dest)
 
 
+def _reject_zip_slip(zip_bytes: bytes) -> None:
+    """Raise 400 immediately if any member would extract outside the repo root.
+
+    This runs in the request (not the background import) so the user gets instant
+    feedback on an unsafe archive, matching the old synchronous behaviour.
+    """
+    root = os.path.abspath("devpilot-repo-root")  # notional extraction root
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for member in zf.namelist():
+            target = os.path.abspath(os.path.join(root, member))
+            if target != root and not target.startswith(root + os.sep):
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST, f"Unsafe path in archive: {member}"
+                )
+
+
 def _to_response(doc: dict) -> RepositoryResponse:
     return RepositoryResponse(
         id=str(doc["_id"]),
@@ -135,8 +152,8 @@ def _store_files(owner_id: str, repo_id: str, root: str) -> int:
     Returns how many file documents were stored.
     """
     files = _files_collection()
-    files.create_index([("repo_id", 1), ("path", 1)], unique=True)
-
+    # The (repo_id, path) unique index is created once at startup (ensure_indexes),
+    # so we no longer rebuild it on every import.
     now = datetime.now(timezone.utc)
     batch: list[dict] = []
     stored = 0
@@ -207,51 +224,80 @@ def _delete_rows(repo_oid: ObjectId, repo_id: str) -> None:
     _repo_collection().delete_one({"_id": repo_oid})
 
 
-def _persist(owner_id: str, base_doc: dict, root: str) -> RepositoryResponse:
-    """Insert the repo document, then store its files. Rolls back on failure."""
-    col = _repo_collection()
-    result = col.insert_one(base_doc)
-    repo_oid = result.inserted_id
-    repo_id = str(repo_oid)
-    try:
-        file_count = _store_files(owner_id, repo_id, root)
-    except Exception:
-        _delete_rows(repo_oid, repo_id)
-        raise
-    col.update_one(
-        {"_id": repo_oid},
-        {"$set": {"status": RepositoryStatus.ready.value, "file_count": file_count}},
+def _create_pending(owner_id: str, *, name: str, source_type: str,
+                    github_url: str | None = None, branch: str | None = None) -> dict:
+    """Insert the repository document before its files exist.
+
+    The slow work (clone/extract, storing files, AI indexing) runs in the
+    background, so the HTTP request returns immediately with status 'indexing'.
+    The UI already polls the repository and shows files once it is 'ready'.
+    """
+    doc = {
+        "owner_id": owner_id,
+        "name": name,
+        "source_type": source_type,
+        "github_url": github_url,
+        "branch": branch,
+        "status": RepositoryStatus.indexing.value,
+        "file_count": 0,
+        "created_at": datetime.now(timezone.utc),
+    }
+    doc["_id"] = _repo_collection().insert_one(doc).inserted_id
+    return doc
+
+
+def _mark_ready(repo_id: str, file_count: int) -> None:
+    _repo_collection().update_one(
+        {"_id": _parse_object_id(repo_id)},
+        {"$set": {"status": RepositoryStatus.ready.value,
+                  "file_count": file_count, "index_error": None}},
     )
-    base_doc["_id"] = repo_oid
-    base_doc["status"] = RepositoryStatus.ready.value
-    base_doc["file_count"] = file_count
-    return _to_response(base_doc)
+
+
+def _mark_failed(repo_id: str, exc: Exception) -> None:
+    detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+    logger.exception("Importing repository %s failed", repo_id)
+    _repo_collection().update_one(
+        {"_id": _parse_object_id(repo_id)},
+        {"$set": {"status": RepositoryStatus.error.value, "index_error": str(detail)[:500]}},
+    )
+
+
+def _run_analysis(owner_id: str, repo_id: str) -> None:
+    # Imported here to avoid an import cycle (pipeline imports this module).
+    from app.modules.pipeline import analyze_repository
+
+    analyze_repository(owner_id, repo_id)
 
 
 # --------------------------------------------------------------------------- #
 # create
 # --------------------------------------------------------------------------- #
 def create_from_upload(user_id: str, name: str, zip_bytes: bytes) -> RepositoryResponse:
+    """Validate the ZIP synchronously, then create the repo. Files are stored by
+    `import_upload` in the background, so the request returns right away."""
     if not zipfile.is_zipfile(io.BytesIO(zip_bytes)):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Uploaded file is not a valid ZIP")
+    _reject_zip_slip(zip_bytes)  # immediate feedback on an unsafe archive
+    doc = _create_pending(user_id, name=name, source_type=SourceType.upload.value)
+    return _to_response(doc)
 
-    staging = tempfile.mkdtemp(prefix="devpilot-upload-")
+
+def import_upload(user_id: str, repo_id: str, zip_bytes: bytes) -> None:
+    """Background: extract the ZIP, store its files, then run the analysis pipeline."""
     try:
-        _safe_extract(zip_bytes, staging)
-        root = _unwrap_single_folder(staging)
-        doc = {
-            "owner_id": user_id,
-            "name": name,
-            "source_type": SourceType.upload.value,
-            "github_url": None,
-            "branch": None,
-            "status": RepositoryStatus.indexing.value,
-            "file_count": 0,
-            "created_at": datetime.now(timezone.utc),
-        }
-        return _persist(user_id, doc, root)
-    finally:
-        _force_rmtree(staging)
+        staging = tempfile.mkdtemp(prefix="devpilot-upload-")
+        try:
+            _safe_extract(zip_bytes, staging)
+            root = _unwrap_single_folder(staging)
+            file_count = _store_files(user_id, repo_id, root)
+        finally:
+            _force_rmtree(staging)
+        _mark_ready(repo_id, file_count)
+    except Exception as exc:  # noqa: BLE001
+        _mark_failed(repo_id, exc)
+        return
+    _run_analysis(user_id, repo_id)
 
 
 def _unwrap_single_folder(path: str) -> str:
@@ -298,36 +344,44 @@ def _clone(clone_url: str, branch: str, dest: str) -> None:
 
 
 def create_from_github(user_id: str, data: GithubRepoCreate) -> RepositoryResponse:
-    """Shallow-clone a public GitHub repo into a temp folder, then store its files.
+    """Create the repo immediately; the clone + file store run in `import_github`.
+
+    The clone is network-bound (and slow behind a corporate proxy), so keeping it
+    out of the request stops the browser from waiting minutes on it. Clone errors
+    (bad branch, private repo) surface on the repository's status + error fields,
+    which the UI polls.
+    """
+    doc = _create_pending(
+        user_id, name=data.name, source_type=SourceType.github.value,
+        github_url=data.github_url, branch=data.branch,
+    )
+    return _to_response(doc)
+
+
+def import_github(user_id: str, repo_id: str, data: GithubRepoCreate) -> None:
+    """Background: shallow-clone the repo, store its files, then run analysis.
 
     We clone from github.com rather than downloading codeload.github.com zipballs,
     because some corporate proxies (e.g. Zscaler) block the codeload host.
     """
     owner_repo = data.github_url.rstrip("/").removeprefix("https://github.com/")
     clone_url = f"https://github.com/{owner_repo}.git"
-
-    staging = tempfile.mkdtemp(prefix="devpilot-clone-")
     try:
-        dest = os.path.join(staging, "repo")
-        _clone(clone_url, data.branch, dest)
-
-        git_dir = os.path.join(dest, ".git")  # we only keep the working tree
-        if os.path.exists(git_dir):
-            _force_rmtree(git_dir)
-
-        doc = {
-            "owner_id": user_id,
-            "name": data.name,
-            "source_type": SourceType.github.value,
-            "github_url": data.github_url,
-            "branch": data.branch,
-            "status": RepositoryStatus.indexing.value,
-            "file_count": 0,
-            "created_at": datetime.now(timezone.utc),
-        }
-        return _persist(user_id, doc, dest)
-    finally:
-        _force_rmtree(staging)
+        staging = tempfile.mkdtemp(prefix="devpilot-clone-")
+        try:
+            dest = os.path.join(staging, "repo")
+            _clone(clone_url, data.branch, dest)
+            git_dir = os.path.join(dest, ".git")  # we only keep the working tree
+            if os.path.exists(git_dir):
+                _force_rmtree(git_dir)
+            file_count = _store_files(user_id, repo_id, dest)
+        finally:
+            _force_rmtree(staging)
+        _mark_ready(repo_id, file_count)
+    except Exception as exc:  # noqa: BLE001
+        _mark_failed(repo_id, exc)
+        return
+    _run_analysis(user_id, repo_id)
 
 
 # --------------------------------------------------------------------------- #

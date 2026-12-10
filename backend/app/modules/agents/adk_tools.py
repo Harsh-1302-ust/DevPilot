@@ -45,6 +45,11 @@ TOOL_POLICY: dict[str, set[str]] = {
 }
 
 
+# Reads each agent may make per run. Every read is re-sent to the model on the
+# next call, so an unlimited number of reads is what makes the runs slow.
+READ_BUDGET = {"developer": 6}
+
+
 def enforce_tool_policy(tool, args: dict, tool_context: ToolContext):
     """before_tool_callback: block any tool the calling agent is not allowed to use."""
     agent = tool_context.agent_name
@@ -54,6 +59,13 @@ def enforce_tool_policy(tool, args: dict, tool_context: ToolContext):
             [{"agent": agent, "tool": tool.name}], where=f"tool:{tool.name}",
         )
         return {"error": f"Agent '{agent}' is not permitted to call '{tool.name}'."}
+    budget = READ_BUDGET.get(agent)
+    if budget is not None and tool.name in READ_TOOLS:
+        key = f"{agent}_reads"
+        used = tool_context.state.get(key, 0) + 1
+        tool_context.state[key] = used
+        if used > budget:
+            return {"error": f"Read limit of {budget} reached. Write your proposal now from the files you already read."}
     return None
 
 

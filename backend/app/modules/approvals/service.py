@@ -28,7 +28,12 @@ from app.core.audit import audit
 from app.core.config import settings
 from app.core.database import get_db
 from app.integrations.groq import client as groq
-from app.modules.approvals.schemas import BranchFile, ProposalDetail, ProposalResponse
+from app.modules.approvals.schemas import (
+    BranchFile,
+    ProposalDetail,
+    ProposalListItem,
+    ProposalResponse,
+)
 from app.modules.guardrails import detectors
 from app.modules.llmops.prompts import get_prompt
 from app.modules.llmops.tracer import trace_context
@@ -239,8 +244,8 @@ def _owned(owner_id: str, proposal_id: str) -> dict:
     return doc
 
 
-def list_proposals(owner_id: str, repo_id: str | None = None, status_filter: str | None = None,
-                   run_id: str | None = None) -> list[ProposalResponse]:
+def _list_query(owner_id: str, repo_id: str | None, status_filter: str | None,
+                run_id: str | None) -> dict:
     query: dict = {"owner_id": owner_id}
     if repo_id:
         query["repo_id"] = repo_id
@@ -248,8 +253,33 @@ def list_proposals(owner_id: str, repo_id: str | None = None, status_filter: str
         query["status"] = status_filter
     if run_id:
         query["run_id"] = run_id
-    docs = _proposals().find(query).sort("created_at", -1).limit(200)
+    return query
+
+
+def list_proposals(owner_id: str, repo_id: str | None = None, status_filter: str | None = None,
+                   run_id: str | None = None) -> list[ProposalResponse]:
+    """Full proposals (including diff). Used internally by the report and the team."""
+    docs = _proposals().find(_list_query(owner_id, repo_id, status_filter, run_id)).sort("created_at", -1).limit(200)
     return [ProposalResponse(**_fields(d)) for d in docs]
+
+
+def list_proposal_summaries(owner_id: str, repo_id: str | None = None, status_filter: str | None = None,
+                            run_id: str | None = None) -> list[ProposalListItem]:
+    """Lightweight list for the API: skips diff/history/contents at the database level."""
+    projection = {"diff": 0, "history": 0, "new_content": 0, "original_content": 0, "rationale": 0}
+    docs = (
+        _proposals().find(_list_query(owner_id, repo_id, status_filter, run_id), projection)
+        .sort("created_at", -1).limit(200)
+    )
+    return [
+        ProposalListItem(
+            id=str(d["_id"]), repo_id=d["repo_id"], run_id=d.get("run_id"), path=d["path"],
+            kind=d["kind"], agent=d["agent"], status=d["status"], version=d["version"],
+            is_new_file=d["is_new_file"], additions=d["additions"], deletions=d["deletions"],
+            checks=d.get("checks", []), created_at=d["created_at"], updated_at=d["updated_at"],
+        )
+        for d in docs
+    ]
 
 
 def get_proposal(owner_id: str, proposal_id: str) -> ProposalDetail:

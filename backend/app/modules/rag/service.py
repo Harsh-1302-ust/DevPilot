@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from bson import ObjectId
 from fastapi import HTTPException, status
+from langchain_core.messages import BaseMessage
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -163,7 +164,7 @@ def search_only(owner_id: str, repo_id: str, question: str, top_k: int, **option
 
 def ask(owner_id: str, repo_id: str, question: str, top_k: int = 5, *, mode: str = "hybrid",
         rerank: bool | None = None, path_prefix: str | None = None,
-        language: str | None = None, history: list[dict] | None = None) -> AskResponse:
+        language: str | None = None, history: list[BaseMessage] | None = None) -> AskResponse:
     groq.require_configured()
     guardrails.check_user_input(question, user_id=owner_id, repo_id=repo_id)
     with trace_context(user_id=owner_id, repo_id=repo_id):

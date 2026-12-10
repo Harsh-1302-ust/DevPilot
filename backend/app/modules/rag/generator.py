@@ -14,6 +14,7 @@ thousand tokens per request.
 
 from collections.abc import Iterator
 
+from langchain_core.messages import BaseMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
@@ -58,18 +59,19 @@ def build_context(hits: list[dict]) -> str:
     return guardrails.sanitize_for_llm(context, where="context")
 
 
-def _history_pairs(history: list[dict] | None) -> list[tuple[str, str]]:
-    """Earlier turns as (role, content) pairs for the chat placeholder."""
-    return [(m["role"], m["content"][:HISTORY_CHARS]) for m in (history or [])[-HISTORY_MESSAGES:]]
+def _recent(history: list[BaseMessage] | None) -> list[BaseMessage]:
+    """The latest turns, each capped in length, for the chat placeholder."""
+    return [type(m)(content=str(m.content)[:HISTORY_CHARS]) for m in (history or [])[-HISTORY_MESSAGES:]]
 
 
-def rewrite_question(question: str, history: list[dict]) -> str:
+def rewrite_question(question: str, history: list[BaseMessage]) -> str:
     """Query transformation: turn a follow-up into a standalone search question."""
     if not history:
         return question
     system, version = get_prompt("query_rewrite")
     transcript = "\n".join(
-        f"{m['role']}: {m['content'][:300]}" for m in history[-HISTORY_MESSAGES:]
+        f"{'user' if m.type == 'human' else 'assistant'}: {str(m.content)[:300]}"
+        for m in history[-HISTORY_MESSAGES:]
     )
     with trace_context(kind="query_rewrite", prompt_name="query_rewrite", prompt_version=version):
         try:
@@ -81,11 +83,11 @@ def rewrite_question(question: str, history: list[dict]) -> str:
     return rewritten[:500] or question
 
 
-def _answer_chain(question: str, hits: list[dict], history: list[dict] | None, system: str):
+def _answer_chain(question: str, hits: list[dict], history: list[BaseMessage] | None, system: str):
     """The chain for one grounded answer, with its inputs."""
     inputs = {
         "system": system,
-        "history": _history_pairs(history),
+        "history": _recent(history),
         "context": build_context(hits),
         "question": question,
     }
@@ -93,7 +95,7 @@ def _answer_chain(question: str, hits: list[dict], history: list[dict] | None, s
     return ANSWER_PROMPT | model | StrOutputParser(), inputs
 
 
-def answer(question: str, hits: list[dict], history: list[dict] | None = None) -> str:
+def answer(question: str, hits: list[dict], history: list[BaseMessage] | None = None) -> str:
     system, version = get_prompt("rag_answer")
     with trace_context(kind="rag_answer", prompt_name="rag_answer", prompt_version=version):
         chain, inputs = _answer_chain(question, hits, history, system)
@@ -101,7 +103,7 @@ def answer(question: str, hits: list[dict], history: list[dict] | None = None) -
     return guardrails.sanitize_output(text)
 
 
-def answer_stream(question: str, hits: list[dict], history: list[dict] | None = None) -> Iterator[str]:
+def answer_stream(question: str, hits: list[dict], history: list[BaseMessage] | None = None) -> Iterator[str]:
     system, version = get_prompt("rag_answer")
     with trace_context(kind="rag_answer", prompt_name="rag_answer", prompt_version=version):
         chain, inputs = _answer_chain(question, hits, history, system)
