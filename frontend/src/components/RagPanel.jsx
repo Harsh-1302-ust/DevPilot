@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import api, { errMsg } from "../api/client";
+import api, { errMsg, streamSSE } from "../api/client";
 
 export default function RagPanel({ repoId }) {
   const [status, setStatus] = useState(null); // { status, chunk_count, embedded_at }
@@ -39,16 +39,28 @@ export default function RagPanel({ repoId }) {
   const ask = async (e) => {
     e.preventDefault();
     setError("");
-    setAnswer(null);
+    // Start with an empty, streaming answer so tokens appear as they arrive.
+    setAnswer({ answer: "", citations: [], streaming: true });
     setAsking(true);
     try {
-      const r = await api.post(`/api/repositories/${repoId}/rag/ask`, {
-        question,
-        top_k: 5,
-      });
-      setAnswer(r.data);
+      await streamSSE(
+        `/api/repositories/${repoId}/rag/ask/stream`,
+        { question, top_k: 5 },
+        (event, data) => {
+          if (event === "citations") {
+            setAnswer((a) => ({ ...a, citations: data.citations }));
+          } else if (event === "token") {
+            setAnswer((a) => ({ ...a, answer: a.answer + data.text }));
+          } else if (event === "done") {
+            setAnswer((a) => ({ ...a, answer: data.content, streaming: false }));
+          } else if (event === "error") {
+            throw new Error(data.detail);
+          }
+        }
+      );
     } catch (err) {
       setError(errMsg(err));
+      setAnswer(null);
     } finally {
       setAsking(false);
     }
@@ -112,7 +124,8 @@ export default function RagPanel({ repoId }) {
       {answer && (
         <div className="mt-4">
           <div className="whitespace-pre-wrap rounded-lg bg-slate-950 p-3 text-sm text-slate-100">
-            {answer.answer}
+            {answer.answer || (answer.streaming ? "Thinking…" : "")}
+            {answer.streaming && answer.answer && <span className="ml-0.5 animate-pulse">▍</span>}
           </div>
           {answer.citations.length > 0 && (
             <div className="mt-3">

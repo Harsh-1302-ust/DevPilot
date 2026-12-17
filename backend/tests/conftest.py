@@ -22,6 +22,9 @@ os.environ["MONGODB_DB_NAME"] = "devpilot_test"
 os.environ["CHROMA_DIR"] = _CHROMA_DIR
 os.environ["GROQ_API_KEY"] = "test-key-not-real"
 os.environ["RERANK_ENABLED"] = "false"
+# Keep indexing offline: contextual enrichment makes a real LLM call per chunk.
+# Tests that want it enable it explicitly (see the enrichment test).
+os.environ["ENRICH_ENABLED"] = "false"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

@@ -59,6 +59,15 @@ def test_ask_returns_grounded_answer_with_citations(client, user, repo, fakes):
     assert "sk-live-" not in json.dumps(fakes.calls)
 
 
+def test_ask_streams_citations_tokens_and_done(client, user, repo, fakes):
+    with client.stream("POST", f"/api/repositories/{repo['id']}/rag/ask/stream",
+                       headers=user["headers"], json={"question": "How are passwords hashed?"}) as r:
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        events = [line[7:] for line in r.iter_lines() if line.startswith("event: ")]
+    assert events[0] == "citations" and events[-1] == "done" and "token" in events
+
+
 def test_ask_requires_an_indexed_repo(client, user, repo):
     from app.core.database import get_db
     from bson import ObjectId

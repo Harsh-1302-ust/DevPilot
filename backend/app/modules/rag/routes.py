@@ -1,4 +1,5 @@
 from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi.responses import StreamingResponse
 
 from app.core.security import get_current_user
 from app.modules.rag.schemas import (
@@ -9,7 +10,13 @@ from app.modules.rag.schemas import (
     RagStatusResponse,
     SearchResponse,
 )
-from app.modules.rag.service import ask, get_rag_status, run_rag_index_safe, search_only
+from app.modules.rag.service import (
+    ask,
+    get_rag_status,
+    run_rag_index_safe,
+    search_only,
+    stream_ask,
+)
 from app.modules.repositories.service import get_repo  # ownership check
 
 router = APIRouter(prefix="/api/repositories", tags=["RAG"])
@@ -49,4 +56,19 @@ def rag_ask(repo_id: str, body: AskRequest, current_user: dict = Depends(get_cur
         current_user["user_id"], repo_id, body.question, body.top_k,
         mode=body.mode, rerank=body.rerank,
         path_prefix=body.path_prefix, language=body.language,
+    )
+
+
+@router.post("/{repo_id}/rag/ask/stream")
+def rag_ask_stream(repo_id: str, body: AskRequest, current_user: dict = Depends(get_current_user)):
+    """Streamed answer as Server-Sent Events: `citations`, many `token`s, then `done`."""
+    stream = stream_ask(
+        current_user["user_id"], repo_id, body.question, body.top_k,
+        mode=body.mode, rerank=body.rerank,
+        path_prefix=body.path_prefix, language=body.language,
+    )
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

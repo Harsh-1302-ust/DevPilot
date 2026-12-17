@@ -9,6 +9,10 @@ Every retrieval is written to `rag_traces` (question, mode, timings, which
 chunks came back) so retrieval quality can be inspected later.
 """
 
+import json
+import queue
+import threading
+from collections.abc import Iterator
 from datetime import datetime, timezone
 
 from bson import ObjectId
@@ -19,8 +23,8 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.integrations.groq import client as groq
 from app.modules.guardrails import service as guardrails
-from app.modules.llmops.tracer import trace_context
-from app.modules.rag import generator, retriever, vector_store
+from app.modules.llmops.tracer import new_trace_id, trace_context
+from app.modules.rag import enrichment, generator, retriever, vector_store
 from app.modules.rag.chunker import build_chunks
 from app.modules.rag.schemas import AskResponse, Citation, SearchResponse
 from app.modules.repositories.service import get_repo_doc
@@ -52,11 +56,18 @@ def index_repository_rag(owner_id: str, repo_id: str, strategy: str = "code_awar
     vector_store.reset_collection(repo_id)
     retriever.invalidate_cache(repo_id)
 
+    # Enrichment (LLM) first, so the context it adds is embedded with each chunk.
+    # It reports 0-50% of progress; embedding reports the rest.
+    def _enrich_progress(done: int, total: int) -> None:
+        _set_rag(repo_doc["_id"], rag_progress=int(done * 50 / max(total, 1)))
+
+    enriched = enrichment.enrich_chunks(repo_id, chunks, _enrich_progress)
+
     for start in range(0, len(chunks), _EMBED_BATCH):
         batch = chunks[start : start + _EMBED_BATCH]
         vector_store.add_chunks(repo_id, batch)  # LangChain embeds and stores the batch
         done = min(start + _EMBED_BATCH, len(chunks))
-        _set_rag(repo_doc["_id"], rag_progress=int(done * 100 / max(len(chunks), 1)))
+        _set_rag(repo_doc["_id"], rag_progress=50 + int(done * 50 / max(len(chunks), 1)))
 
     retriever.invalidate_cache(repo_id)
     if settings.rerank_enabled and chunks:
@@ -68,6 +79,7 @@ def index_repository_rag(owner_id: str, repo_id: str, strategy: str = "code_awar
         repo_doc["_id"],
         rag_status="ready",
         rag_chunk_count=len(chunks),
+        rag_enriched_count=enriched,
         rag_strategy=strategy,
         rag_progress=100,
         rag_embedded_at=datetime.now(timezone.utc),
@@ -91,6 +103,7 @@ def get_rag_status(owner_id: str, repo_id: str) -> dict:
     return {
         "status": doc.get("rag_status", "none"),
         "chunk_count": doc.get("rag_chunk_count", 0),
+        "enriched_count": doc.get("rag_enriched_count", 0),
         "strategy": doc.get("rag_strategy"),
         "progress": doc.get("rag_progress", 0),
         "error": doc.get("rag_error"),
@@ -176,3 +189,61 @@ def ask(owner_id: str, repo_id: str, question: str, top_k: int = 5, *, mode: str
         text = generator.answer(question, hits, history)
     info["search_question"] = search_question
     return AskResponse(answer=text, citations=to_citations(hits), retrieval=info)
+
+
+def _sse(event: str, data) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+def stream_ask(owner_id: str, repo_id: str, question: str, top_k: int = 5, *, mode: str = "hybrid",
+               rerank: bool | None = None, path_prefix: str | None = None,
+               language: str | None = None, history: list[BaseMessage] | None = None) -> Iterator[str]:
+    """Server-Sent Events stream for a one-off RAG question: `citations`, many
+    `token`s, then `done` (or `error`), matching the chat stream's protocol.
+
+    The up-front checks run here so a bad request still gets a normal HTTP error;
+    the returned iterator does the streaming. The work runs in one worker thread
+    feeding a queue, so the tracing context stays consistent for the whole answer.
+    """
+    require_ready(owner_id, repo_id)
+    groq.require_configured()
+    guardrails.check_user_input(question, user_id=owner_id, repo_id=repo_id)
+    events: queue.Queue = queue.Queue()
+
+    def work():
+        try:
+            with trace_context(user_id=owner_id, repo_id=repo_id, trace_id=new_trace_id()):
+                search_question = generator.rewrite_question(question, history or [])
+                hits, info = search(
+                    owner_id, repo_id, search_question, top_k, mode=mode, rerank=rerank,
+                    path_prefix=path_prefix, language=language,
+                )
+                info["search_question"] = search_question
+                citations = to_citations(hits)
+                events.put(_sse("citations", {
+                    "citations": [c.model_dump() for c in citations],
+                    "search_question": search_question,
+                    "retrieval": info,
+                }))
+                pieces: list[str] = []
+                for piece in generator.answer_stream(question, hits, history):
+                    pieces.append(piece)
+                    events.put(_sse("token", {"text": piece}))
+                final = guardrails.sanitize_output("".join(pieces))
+                events.put(_sse("done", {"content": final}))
+        except Exception as exc:  # noqa: BLE001
+            message = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc}"
+            events.put(_sse("error", {"detail": str(message)[:300]}))
+        finally:
+            events.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+
+    def iterator() -> Iterator[str]:
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield item
+
+    return iterator()

@@ -1,43 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import api, { API_BASE, authHeaders, errMsg, timeAgo } from "../api/client";
+import api, { errMsg, streamSSE, timeAgo } from "../api/client";
 import { invalidate, useResource } from "../store/useStore";
 import RepoPicker, { useRepoId } from "../components/RepoPicker";
 import { Button, Card, Empty, Notice, PageHeader, inputClass } from "../components/ui";
-
-// Read a Server-Sent Events response from fetch (EventSource cannot send a POST body or headers).
-async function streamSSE(url, body, onEvent) {
-  const res = await fetch(`${API_BASE}${url}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    // FastAPI returns a list of problems for invalid input, and a text message otherwise.
-    const detail = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : data.detail;
-    throw new Error(detail || `Request failed (${res.status})`);
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let end;
-    while ((end = buffer.indexOf("\n\n")) !== -1) {
-      const block = buffer.slice(0, end);
-      buffer = buffer.slice(end + 2);
-      let event = "message";
-      let data = "";
-      for (const line of block.split("\n")) {
-        if (line.startsWith("event: ")) event = line.slice(7);
-        if (line.startsWith("data: ")) data += line.slice(6);
-      }
-      if (data) onEvent(event, JSON.parse(data));
-    }
-  }
-}
 
 export default function Chat() {
   const [repoId, setRepoId] = useRepoId();

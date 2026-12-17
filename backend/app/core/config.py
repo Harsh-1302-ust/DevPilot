@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"     # ~90 MB
     rerank_enabled: bool = True
 
+    # Contextual enrichment: an LLM "agent" step that, at index time, writes a one-line
+    # context for every chunk (what it is + how it fits the file) and prepends it before
+    # embedding. Improves retrieval, but costs one Groq call per chunk; turn off on the
+    # free tier for large repos or when GROQ_API_KEY is unset (indexing then skips it).
+    enrich_enabled: bool = True
+
     # Where ChromaDB persists its vector index on disk.
     chroma_dir: str = "chroma_db"
 
